@@ -64,6 +64,13 @@ const allowedEnvironment = [
 ];
 export function configuration(opts: Record<string, any>) {
   return {
+    ...(opts.meshEdit ? { mesh_edit: {
+      source_glb: sourceRelativePath(opts.meshEdit.sourceGlb),
+      alignment_file: opts.meshEdit.alignmentPath ? sourceRelativePath(opts.meshEdit.alignmentPath) : null,
+      component_steps: opts.meshEdit.componentSteps ?? 2,
+      require_named_parts: opts.meshEdit.requireParts !== false,
+      representation: "edited Blender mesh", automatic_evidence: true,
+    } } : {}),
     requested: Object.fromEntries(allowedOptions.filter(key => opts[key] !== undefined).map(key => [
       key, ["inputImage", "motionPlanPath", "pricingFile"].includes(key) ? sourceRelativePath(opts[key]) : opts[key],
     ])),
@@ -106,6 +113,7 @@ export function environmentMetadata() {
 }
 export function outputMetadata(output: string) {
   const names = ["image.png", "prompt.txt", "effective_text.txt", "draft.scad", "draft.obj", "final.scad", "final.obj", "final.stl", "final_summary.txt",
+    "final.blend", "final.glb", "editing_program.json", "replay_mesh.py", "mesh_inputs.json", "mesh_plan.json", "mesh_parts.json", "mesh_result.json", "mesh_state.json",
     "plan.json", "parts_summary.json", "final_materials.json", "final_painted.obj", "motion/motion_plan.json"];
   return Object.fromEntries(names.filter(name => existsSync(join(output, name))).map(name => {
     const record = fileRecord(join(output, name));

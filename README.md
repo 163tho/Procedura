@@ -105,6 +105,7 @@ report to see what the run produced.
 
 ## Guides
 
+- [Reference-guided mesh editing](docs/mesh-editing.md): edit an imported Hunyuan GLB against a reference image, with Blender checkpoints and verified replay.
 - [MCP guide](docs/mcp.md): setup, text-only models, and help with failed runs.
 - [Run tracking](docs/run-tracking.md): per-run usage, cost estimates, timing and reproducibility.
 - [API guide](docs/api.md): use a model API key, run batches, or repeat a stage.

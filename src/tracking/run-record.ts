@@ -97,7 +97,7 @@ export class RunRecorder implements TrackingSink {
       this.attempt = {
         attempt_id: this.attemptId, previous_attempt_id: this.summary.latest_attempt_id ?? null,
         mode: opts.redo ? "redo" : opts.motionOnly ? "motion-only"
-          : existsSync(join(this.directory, "draft.scad")) || existsSync(join(this.directory, "plan.json")) ? "resume-or-reuse" : "new",
+          : existsSync(join(this.directory, "draft.scad")) || existsSync(join(this.directory, "plan.json")) || existsSync(join(this.directory, "mesh_state.json")) ? "resume-or-reuse" : "new",
         experiment: { name: opts.experimentName ?? null, dataset_id: opts.datasetId ?? null, repetition: opts.repetition ?? null },
         input_summary: this.inputTracker.summary,
         started_at: now(), ended_at: null, status: "running", duration_ms: null,

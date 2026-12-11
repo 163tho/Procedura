@@ -20,7 +20,8 @@
     "motion": "bun run scripts/motion.ts",
     "batch": "bun run scripts/batch.ts",
     "results": "bun run scripts/results-server.ts",
-    "test:tracking": "bun test tests/run-tracking.test.ts"
+    "test:tracking": "bun test tests/run-tracking.test.ts",
+    "test:mesh": "bun run scripts/test-mesh.ts"
   },
   "dependencies": {
     "@harness/template": "file:./vendor/harness",

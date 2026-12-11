@@ -17,6 +17,9 @@ import { imageGenAvailable, imageGenDisabledReason } from "../src/imagegen/image
 import type { MotionCollisionApproximation } from "../src/motion/types.ts";
 
 interface Args {
+  meshInput?: string;
+  meshAlignment?: string;
+  meshComponentSteps?: number;
   outputDir: string;
   prompt?: string;
   promptFile?: string;
@@ -66,6 +69,14 @@ function parseArgs(argv: string[]): Args {
     exportStl: false, paint: false, motion: false };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]!;
+    if (["--mesh-input", "--mesh-alignment", "--mesh-component-steps"].includes(a)) {
+      const value = argv[++i];
+      if (!value || value.startsWith("--")) { console.error(`${a} requires a value`); process.exit(2); }
+      if (a === "--mesh-input") args.meshInput = resolvePath(value);
+      if (a === "--mesh-alignment") args.meshAlignment = resolvePath(value);
+      if (a === "--mesh-component-steps") args.meshComponentSteps = Number(value);
+      continue;
+    }
     if (["--experiment", "--dataset-id", "--repetition", "--pricing-file"].includes(a)) {
       const value = argv[++i];
       if (!value || value.startsWith("--")) { console.error(a + " requires a value"); process.exit(2); }
@@ -132,6 +143,12 @@ function parseArgs(argv: string[]): Args {
     process.exit(2);
   }
   // Both of these would otherwise fail deep inside a stage, minutes in, with a
+  if (args.meshInput && ((!args.image && !existsSync(join(resolvePath(args.outputDir), "image.png"))) || args.noImage)) {
+    console.error("--mesh-input requires --image PATH (or the saved reference on resume)"); process.exit(2);
+  }
+  if (!args.meshInput && (args.meshAlignment || args.meshComponentSteps !== undefined)) {
+    console.error("--mesh-alignment and --mesh-component-steps require --mesh-input"); process.exit(2);
+  }
   // message about something else.
   if (args.noImage && args.image !== undefined) {
     console.error(`--no-image and --image PATH are contradictory: one says use no reference, the other supplies one`);
@@ -180,6 +197,11 @@ Usage:
   bun run scripts/procedura.ts -o <output_dir>                    # resume on existing draft dir
 
 Options:
+  --mesh-input GLB       opt into reference-guided Blender mesh editing; requires
+                         --image and a description. Original GLB stays unchanged.
+  --mesh-alignment JSON  explicit rotation_degrees XYZ, translation, scale,
+                         units and semantic_axes; see docs/mesh-editing.md.
+  --mesh-component-steps N bounded inspect/edit rounds per component (1–3; default 2)
   --experiment NAME     optional experiment label saved in run.json
   --dataset-id ID       optional dataset/object identifier
   --repetition N        optional positive repetition index
@@ -329,6 +351,9 @@ const staging = beginStaging(args.outputDir, args.staging ?? "auto");
 let result;
 try {
   result = await runProcedura({
+  ...(args.meshInput ? { meshEdit: { sourceGlb: args.meshInput,
+    ...(args.meshAlignment ? { alignmentPath: args.meshAlignment } : {}),
+    ...(args.meshComponentSteps !== undefined ? { componentSteps: args.meshComponentSteps } : {}) } } : {}),
     outputDir: staging.workDir,
     trackingOutputDir: args.outputDir,
     ...(args.experimentName !== undefined ? { experimentName: args.experimentName } : {}),
@@ -419,7 +444,12 @@ if (result.draft) {
 }
 console.log(`  phase 2 (refine): verdict=${result.refine.verdict} ` +
             `steps=${result.refine.steps}`);
-console.log(`  outputs: ${result.refine.outputs.scadPath}`);
+console.log(`  outputs: ${result.meshEdit?.glbPath ?? result.refine.outputs.scadPath}`);
+if (result.meshEdit) {
+  console.log(`           ${result.meshEdit.blendPath}\n           ${result.meshEdit.programPath}`);
+  console.log(`  mesh edits: ${result.meshEdit.acceptedEdits}; replay verified: ${result.meshEdit.replayVerified}`);
+  console.log(`  named parts: ${result.meshEdit.separatedParts}/${result.meshEdit.parts.required.length}; shape edits: ${result.meshEdit.geometryEdits}; final accepted: ${result.meshEdit.finalAccepted}`);
+}
 if (result.refine.outputs.stlPath) console.log(`           ${result.refine.outputs.stlPath}`);
 if (result.paint) {
   console.log(`  phase 3 (paint):  ${result.paint.ok ? "ok" : "FAILED"}` +

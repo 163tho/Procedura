@@ -834,6 +834,160 @@ export function parsePlanReview(
   return { ok, notes, plan };
 }
 
+/** The original incremental plan + best-effort review stage, shared by SCAD
+ * and mesh editing. Prompts, request contracts, parse retries, merge rules and
+ * review failure behavior are kept here so mesh mode cannot redefine them. */
+export interface PartPlanningOptions {
+  text: string;
+  outputDir: string;
+  plan: PartPlanItem[];
+  textOnly?: boolean;
+  resume?: boolean;
+  maxParts?: number;
+  motionAware?: boolean;
+  assemblyAware?: boolean;
+  planReviewIters?: number;
+  llmGenerate: (system: string, parts: CanonicalPart[], label: string) => Promise<{ rawText: string; reasoning: string }>;
+  refParts: (header: string, stage: string) => CanonicalPart[];
+  recordTurn: (label: string, hasImage: boolean, text: string, reasoning: string, meta: Record<string, unknown>) => void;
+  emit: (type: string, payload?: Record<string, unknown>) => void;
+  log: (line: string) => void;
+}
+export async function runPartPlanning(opts: PartPlanningOptions): Promise<PlanReview[]> {
+  const { text, outputDir: outDir, plan, llmGenerate, refParts, recordTurn, emit, log,
+    textOnly = false, resume: resuming = false, maxParts = DEFAULT_MAX_PARTS,
+    motionAware = false, assemblyAware = false } = opts;
+  const planMotionAddendum = motionAware ? "\n\n" + readFileSync(PLAN_MOTION_ADDENDUM_PATH, "utf8") : "";
+  const planAssemblyAddendum = assemblyAware ? "\n\n" + readFileSync(PLAN_ASSEMBLY_ADDENDUM_PATH, "utf8") : "";
+  const planSystem = readFileSync(PLAN_SYSTEM_PATH, "utf8") + planMotionAddendum + planAssemblyAddendum;
+  const reviews: PlanReview[] = [];
+  if (!resuming) {
+    let planErr: string | null = null;
+    for (let attempt = 1; attempt <= PLAN_MAX_ATTEMPTS; attempt++) {
+      const planUserText =
+        "Object to decompose:\n\n" +
+        `=== TEXT DESCRIPTION ===\n${text}\n\n` +
+        (textOnly ? "" : "=== REFERENCE IMAGE ===\nAttached below.\n\n") +
+        (planErr ? `Your previous reply could not be parsed (${planErr}). ` : "") +
+        "Produce the ordered JSON build plan now. Return ONLY the JSON array.";
+      const { rawText, reasoning } = await llmGenerate(planSystem, [
+        { kind: "text", text: planUserText },
+        ...refParts("Reference image", "planning"),
+      ], "draft.plan");
+      writeFileSync(join(outDir, "plan_response.txt"), rawText, "utf8");
+      if (reasoning.trim()) writeFileSync(join(outDir, "plan_thinking.txt"), reasoning, "utf8");
+      recordTurn("(plan request)", true, rawText, reasoning, { stage: "plan", attempt });
+      try {
+        plan.push(...parsePlanJson(rawText, maxParts, { motion: motionAware, assembly: assemblyAware }));
+        break;
+      } catch (e) {
+        planErr = (e as Error).message;
+        log(`      plan parse failed (attempt ${attempt}): ${planErr}`);
+      }
+    }
+    if (plan.length === 0) {
+      throw new Error(`planning failed: ${planErr ?? "unparseable"}`);
+    }
+  }
+  {
+    {
+      const dropped = enforceMotionParentOrder(plan);
+      if (dropped.length) {
+        log(`      plan motion: dropped forward/unknown parent ref on ${dropped.join(", ")}`);
+      }
+      const droppedAsm = enforceAssemblyPartnerOrder(plan);
+      if (droppedAsm.length) {
+        log(`      plan assembly: dropped forward/unknown partner ref on ${droppedAsm.join(", ")}`);
+      }
+    }
+    writeFileSync(join(outDir, "plan.json"), JSON.stringify(plan, null, 2), "utf8");
+    emit("draft.plan.ready", { partCount: plan.length });
+    log(`      plan: ${plan.length} parts — ${plan.map((p) => p.name).join(", ")}`);
+  }
+
+  // ── Stage B2: plan review/refine loop ───────────────────────────────
+  // A critic reviews the plan against the reference + text (completeness,
+  // ordering, decomposition, description detail) and returns a corrected
+  // plan + an `ok` flag. Loop until ok or DEFAULT_PLAN_REVIEW_ITERS. The
+  // whole loop is best-effort: a transport failure or an unparseable review
+  // stops reviewing and proceeds with the best plan so far (never kills the
+  // run). Set PROCEDURA_PLAN_REVIEW_ITERS=0 to disable.
+  const planReviewIters = opts.planReviewIters ?? DEFAULT_PLAN_REVIEW_ITERS;
+  if (!resuming && planReviewIters > 0) {
+    const planReviewSystem = readFileSync(PLAN_REVIEW_SYSTEM_PATH, "utf8") +
+      planMotionAddendum + planAssemblyAddendum +
+      (motionAware ? "\n\n" + PLAN_REVIEW_MOTION_NOTE : "") +
+      (assemblyAware ? "\n\n" + PLAN_REVIEW_ASSEMBLY_NOTE : "");
+    emit("draft.plan.review_started", { maxIters: planReviewIters });
+    for (let iter = 1; iter <= planReviewIters; iter++) {
+      const planText = plan
+        .map((p, i) => `${i + 1}. ${p.name} (${p.level ?? "L?"}): ${p.description}` +
+          (motionAware && p.motion ? ` [motion: ${describeMotionDecl(p.motion)}]` : "") +
+          (assemblyAware && p.assembly ? ` [assembly: ${describeAssemblyDecl(p.assembly)}]` : ""))
+        .join("\n");
+      const reviewParts: CanonicalPart[] = [
+        {
+          kind: "text",
+          text:
+            (textOnly
+              ? "Review this build plan against the text description. "
+              : "Review this build plan against the reference image and text. ") + +
+            "ADD-AND-SHARPEN ONLY: add genuinely missing parts and sharpen vague " +
+            "descriptions — never merge, remove, rename, or reorder the planned " +
+            "parts, and keep the planner's left/right assignments.\n\n" +
+            `=== TEXT DESCRIPTION ===\n${text}\n\n` +
+            `=== CURRENT PLAN (${plan.length} parts) ===\n${planText}\n\n` +
+            "Return ONLY the JSON object {ok, notes, plan}.",
+        },
+        ...refParts("Reference image (whole object)", "plan_review"),
+      ];
+      let rawText = ""; let reasoning = "";
+      try {
+        ({ rawText, reasoning } = await llmGenerate(planReviewSystem, reviewParts, "draft.plan_review"));
+      } catch (e) {
+        log(`      plan-review iter ${iter} call failed: ${(e as Error).message} — keeping plan`);
+        break;
+      }
+      writeFileSync(join(outDir, `plan_review_${pad2(iter)}.txt`), rawText, "utf8");
+      if (reasoning.trim()) writeFileSync(join(outDir, `plan_review_${pad2(iter)}_thinking.txt`), reasoning, "utf8");
+      recordTurn(`(plan review ${iter})`, true, rawText, reasoning, { stage: "plan-review", iter });
+      const review = parsePlanReview(rawText, maxParts, { motion: motionAware, assembly: assemblyAware });
+      if (!review) {
+        log(`      plan-review iter ${iter}: unparseable response — keeping plan, ending review`);
+        break;
+      }
+      reviews.push(review);
+      if (review.plan && review.plan.length) {
+        const m = mergeReviewedPlan(plan, review.plan);
+        plan.splice(0, plan.length, ...m.plan);
+        const droppedParents = enforceMotionParentOrder(plan);
+        if (droppedParents.length) {
+          log(`      plan review ${iter}: dropped forward/unknown motion parent on ${droppedParents.join(", ")}`);
+        }
+        const droppedPartners = enforceAssemblyPartnerOrder(plan);
+        if (droppedPartners.length) {
+          log(`      plan review ${iter}: dropped forward/unknown assembly partner on ${droppedPartners.join(", ")}`);
+        }
+        writeFileSync(join(outDir, "plan.json"), JSON.stringify(plan, null, 2), "utf8");
+        if (m.rejectedDrops.length) {
+          log(`      plan review ${iter}: REJECTED removal/rename of ${m.rejectedDrops.join(", ")} (add-only)`);
+        }
+        if (m.added.length || m.sharpened.length) {
+          log(`      plan review ${iter}: +${m.added.length} part(s)` +
+              (m.added.length ? ` [${m.added.join(", ")}]` : "") +
+              `, sharpened ${m.sharpened.length}`);
+        }
+      }
+      log(`      plan review ${iter}/${planReviewIters}: ${review.ok ? "OK" : "revise"} → ` +
+          `${plan.length} parts${review.notes ? " — " + review.notes.slice(0, 160) : ""}`);
+      emit("draft.plan.reviewed", { iter, ok: review.ok, partCount: plan.length });
+      if (review.ok) break;
+    }
+  }
+
+  return reviews;
+}
+
 // ──────────────────────────────────────────────────────────────────────────
 // Per-part response parsing
 // ──────────────────────────────────────────────────────────────────────────
@@ -2398,7 +2552,6 @@ export async function runIncrementalDraft(
     const planAssemblyAddendum = assemblyAware
       ? "\n\n" + readFileSync(PLAN_ASSEMBLY_ADDENDUM_PATH, "utf8")
       : "";
-    const planSystem = readFileSync(PLAN_SYSTEM_PATH, "utf8") + planMotionAddendum + planAssemblyAddendum;
     // NO-PLAN ablation: Stage B and Stage B2 do not happen at all. The
     // per-step decision that replaces them lives in Stage C, where it can see
     // the build so far.
@@ -2413,128 +2566,11 @@ export async function runIncrementalDraft(
       // killed run still leaves the parts it decided on, in order.
       if (!resuming) writeFileSync(planJsonPath, "[]", "utf8");
     }
-    if (!noPlan && !resuming) {
-      let planErr: string | null = null;
-      for (let attempt = 1; attempt <= PLAN_MAX_ATTEMPTS; attempt++) {
-        const planUserText =
-          "Object to decompose:\n\n" +
-          `=== TEXT DESCRIPTION ===\n${text}\n\n` +
-          (textOnly ? "" : "=== REFERENCE IMAGE ===\nAttached below.\n\n") +
-          (planErr ? `Your previous reply could not be parsed (${planErr}). ` : "") +
-          "Produce the ordered JSON build plan now. Return ONLY the JSON array.";
-        const { rawText, reasoning } = await llmGenerate(planSystem, [
-          { kind: "text", text: planUserText },
-          ...refParts("Reference image", "planning"),
-        ], "draft.plan");
-        writeFileSync(join(outDir, "plan_response.txt"), rawText, "utf8");
-        if (reasoning.trim()) writeFileSync(join(outDir, "plan_thinking.txt"), reasoning, "utf8");
-        recordTurn("(plan request)", true, rawText, reasoning, { stage: "plan", attempt });
-        try {
-          plan.push(...parsePlanJson(rawText, maxParts, { motion: motionAware, assembly: assemblyAware }));
-          break;
-        } catch (e) {
-          planErr = (e as Error).message;
-          log(`      plan parse failed (attempt ${attempt}): ${planErr}`);
-        }
-      }
-      if (plan.length === 0) {
-        throw new Error(`planning failed: ${planErr ?? "unparseable"}`);
-      }
-    }
-    if (!noPlan) {
-      {
-        const dropped = enforceMotionParentOrder(plan);
-        if (dropped.length) {
-          log(`      plan motion: dropped forward/unknown parent ref on ${dropped.join(", ")}`);
-        }
-        const droppedAsm = enforceAssemblyPartnerOrder(plan);
-        if (droppedAsm.length) {
-          log(`      plan assembly: dropped forward/unknown partner ref on ${droppedAsm.join(", ")}`);
-        }
-      }
-      writeFileSync(join(outDir, "plan.json"), JSON.stringify(plan, null, 2), "utf8");
-      emit("draft.plan.ready", { partCount: plan.length });
-      log(`      plan: ${plan.length} parts — ${plan.map((p) => p.name).join(", ")}`);
-    }
-
-    // ── Stage B2: plan review/refine loop ───────────────────────────────
-    // A critic reviews the plan against the reference + text (completeness,
-    // ordering, decomposition, description detail) and returns a corrected
-    // plan + an `ok` flag. Loop until ok or DEFAULT_PLAN_REVIEW_ITERS. The
-    // whole loop is best-effort: a transport failure or an unparseable review
-    // stops reviewing and proceeds with the best plan so far (never kills the
-    // run). Set PROCEDURA_PLAN_REVIEW_ITERS=0 to disable.
-    const planReviewIters = opts.planReviewIters ?? DEFAULT_PLAN_REVIEW_ITERS;
-    if (!noPlan && !resuming && planReviewIters > 0) {
-      const planReviewSystem = readFileSync(PLAN_REVIEW_SYSTEM_PATH, "utf8") +
-        planMotionAddendum + planAssemblyAddendum +
-        (motionAware ? "\n\n" + PLAN_REVIEW_MOTION_NOTE : "") +
-        (assemblyAware ? "\n\n" + PLAN_REVIEW_ASSEMBLY_NOTE : "");
-      emit("draft.plan.review_started", { maxIters: planReviewIters });
-      for (let iter = 1; iter <= planReviewIters; iter++) {
-        const planText = plan
-          .map((p, i) => `${i + 1}. ${p.name} (${p.level ?? "L?"}): ${p.description}` +
-            (motionAware && p.motion ? ` [motion: ${describeMotionDecl(p.motion)}]` : "") +
-            (assemblyAware && p.assembly ? ` [assembly: ${describeAssemblyDecl(p.assembly)}]` : ""))
-          .join("\n");
-        const reviewParts: CanonicalPart[] = [
-          {
-            kind: "text",
-            text:
-              (textOnly
-                ? "Review this build plan against the text description. "
-                : "Review this build plan against the reference image and text. ") + +
-              "ADD-AND-SHARPEN ONLY: add genuinely missing parts and sharpen vague " +
-              "descriptions — never merge, remove, rename, or reorder the planned " +
-              "parts, and keep the planner's left/right assignments.\n\n" +
-              `=== TEXT DESCRIPTION ===\n${text}\n\n` +
-              `=== CURRENT PLAN (${plan.length} parts) ===\n${planText}\n\n` +
-              "Return ONLY the JSON object {ok, notes, plan}.",
-          },
-          ...refParts("Reference image (whole object)", "plan_review"),
-        ];
-        let rawText = ""; let reasoning = "";
-        try {
-          ({ rawText, reasoning } = await llmGenerate(planReviewSystem, reviewParts, "draft.plan_review"));
-        } catch (e) {
-          log(`      plan-review iter ${iter} call failed: ${(e as Error).message} — keeping plan`);
-          break;
-        }
-        writeFileSync(join(outDir, `plan_review_${pad2(iter)}.txt`), rawText, "utf8");
-        if (reasoning.trim()) writeFileSync(join(outDir, `plan_review_${pad2(iter)}_thinking.txt`), reasoning, "utf8");
-        recordTurn(`(plan review ${iter})`, true, rawText, reasoning, { stage: "plan-review", iter });
-        const review = parsePlanReview(rawText, maxParts, { motion: motionAware, assembly: assemblyAware });
-        if (!review) {
-          log(`      plan-review iter ${iter}: unparseable response — keeping plan, ending review`);
-          break;
-        }
-        if (review.plan && review.plan.length) {
-          const m = mergeReviewedPlan(plan, review.plan);
-          plan.splice(0, plan.length, ...m.plan);
-          const droppedParents = enforceMotionParentOrder(plan);
-          if (droppedParents.length) {
-            log(`      plan review ${iter}: dropped forward/unknown motion parent on ${droppedParents.join(", ")}`);
-          }
-          const droppedPartners = enforceAssemblyPartnerOrder(plan);
-          if (droppedPartners.length) {
-            log(`      plan review ${iter}: dropped forward/unknown assembly partner on ${droppedPartners.join(", ")}`);
-          }
-          writeFileSync(join(outDir, "plan.json"), JSON.stringify(plan, null, 2), "utf8");
-          if (m.rejectedDrops.length) {
-            log(`      plan review ${iter}: REJECTED removal/rename of ${m.rejectedDrops.join(", ")} (add-only)`);
-          }
-          if (m.added.length || m.sharpened.length) {
-            log(`      plan review ${iter}: +${m.added.length} part(s)` +
-                (m.added.length ? ` [${m.added.join(", ")}]` : "") +
-                `, sharpened ${m.sharpened.length}`);
-          }
-        }
-        log(`      plan review ${iter}/${planReviewIters}: ${review.ok ? "OK" : "revise"} → ` +
-            `${plan.length} parts${review.notes ? " — " + review.notes.slice(0, 160) : ""}`);
-        emit("draft.plan.reviewed", { iter, ok: review.ok, partCount: plan.length });
-        if (review.ok) break;
-      }
-    }
+    if (!noPlan) await runPartPlanning({
+      text, outputDir: outDir, plan, textOnly, resume: resuming, maxParts,
+      motionAware, assemblyAware, planReviewIters: opts.planReviewIters,
+      llmGenerate, refParts, recordTurn, emit, log,
+    });
 
     const partSystem = readFileSync(SCAD_PART_SYSTEM_PATH, "utf8");
 

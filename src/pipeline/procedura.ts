@@ -37,8 +37,11 @@ import { runPaint, type PaintResult } from "./paint.ts";
 import { runMotionExport, type MotionExportResult } from "./motion.ts";
 import type { MotionCollisionApproximation } from "../motion/types.ts";
 import { renderAOViews } from "../render/ao.ts";
+import { runMeshEditing, type MeshEditOptions, type MeshEditResult } from "./mesh-edit.ts";
 
 export interface RunProceduraOpts {
+  /** Opt-in reference-guided editing of a source GLB, using Blender checkpoints. */
+  meshEdit?: MeshEditOptions;
   /** Free-text prompt. Required unless artifacts already exist in outputDir. */
   text?: string;
   outputDir: string;
@@ -166,6 +169,7 @@ export interface RunProceduraOpts {
 }
 
 export interface RunProceduraResult {
+  meshEdit?: MeshEditResult;
   outputDir: string;
   trajectoryPath: string;
   draft?: DraftResult | IncrementalDraftResult;
@@ -213,11 +217,12 @@ export async function runProcedura(opts: RunProceduraOpts): Promise<RunProcedura
   return recordRun(opts.trackingOutputDir ?? opts.outputDir, opts, () => runProceduraImpl(opts), result => {
     const draft = result.draft;
     const parts = draft && "parts" in draft ? draft.parts : [];
-    const needsReview = !result.refine.ok || result.paint?.ok === false
+    const needsReview = !result.refine.ok || result.meshEdit?.ok === false || result.paint?.ok === false
       || Boolean(result.paint?.degraded?.length) || result.motion?.ok === false;
     return {
       status: opts.signal?.aborted || result.refine.verdict === "aborted" ? "aborted" : needsReview ? "needs_review" : "completed",
       outcome: {
+        mesh_edit: result.meshEdit ?? null,
         draft: draft ? { ok: draft.ok, duration_ms: draft.durationMs,
           parts_planned: "plan" in draft ? draft.plan.length : null,
           parts_generated: "partsGenerated" in draft ? draft.partsGenerated : null,
@@ -239,6 +244,23 @@ async function runProceduraImpl(opts: RunProceduraOpts): Promise<RunProceduraRes
 
   const runStamp = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
   const writer = createFileTrajectoryWriter(join(outDir, "_trajectory"), `procedura-${runStamp}`);
+
+  if (opts.meshEdit) {
+    try {
+      if (opts.paint || opts.motion || opts.motionOnly || opts.motionAware || opts.assembly || opts.noPlan || opts.textOnly || opts.redo) {
+        throw new Error("Mesh mode requires reference planning and excludes paint, motion, assembly, text-only and redo. Use a new output directory for changed inputs.");
+      }
+      console.log(`\n=== Procedura reference-guided mesh editing ===\n  output_dir: ${outDir}`);
+      const mesh = await runMeshEditing({ ...opts, meshEdit: opts.meshEdit, trajectorySink: writer.sink });
+      skipPhase("paint", "Outside mesh-editing scope.");
+      skipPhase("motion", "Outside mesh-editing scope.");
+      return { outputDir: outDir, trajectoryPath: writer.path, meshEdit: mesh,
+        refine: { ok: mesh.ok, verdict: mesh.ok ? "ok" : "give_up", summary: mesh.summary,
+          outputs: { scadPath: "", objPath: mesh.objPath, previewDir: join(outDir, mesh.finalAccepted ? "preview_final" : "preview_working"),
+            trajectoryPath: writer.path, diagnosisPath: join(outDir, "mesh_result.json") },
+          steps: mesh.refineSteps, toolCalls: 0 } };
+    } finally { await writer.close(); }
+  }
 
   const exportStl = opts.exportStl ?? false;
 
