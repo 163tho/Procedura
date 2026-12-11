@@ -1,0 +1,2 @@
+- fixed viewpoints for cameras (shouldnt care about what views there are and their names) (cli.py, prepare_bundle())
+- 

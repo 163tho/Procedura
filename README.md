@@ -120,3 +120,10 @@ The code that connects to models uses design ideas from
 
 MIT. See [LICENSE](LICENSE). OpenSCAD and Blender are separate tools with GPL
 licenses.
+
+## Experimental mesh initialization
+
+A separate Blender prototype projects part-plan segmentations onto an initial
+Hunyuan mesh and replaces parts with parameterized geometry. See the
+[quick instruction guide](docs/mesh-initialization-prototype.md).
+The existing SCAD commands remain unchanged.
